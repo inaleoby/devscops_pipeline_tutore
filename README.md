@@ -12,9 +12,10 @@ la **chaîne de sécurité intégrée au pipeline** (`Jenkinsfile`), qui illustr
 une démarche *shift-left* — détecter les vulnérabilités le plus tôt possible
 dans le cycle de développement plutôt qu'en production.
 
-> Projet pédagogique : certaines valeurs (identifiants MongoDB dans
-> `k8s/secret.yaml`, IP EC2, image Docker Hub) sont des valeurs de
-> démonstration à ne pas réutiliser telles quelles.
+> Projet pédagogique : certaines valeurs (IP EC2, image Docker Hub) sont des
+> valeurs de démonstration à ne pas réutiliser telles quelles. Les
+> identifiants MongoDB ne sont volontairement **pas** versionnés — voir
+> [Secrets Kubernetes](#secrets-kubernetes).
 
 ---
 
@@ -37,6 +38,7 @@ dans le cycle de développement plutôt qu'en production.
 - [Tests & couverture de code](#tests--couverture-de-code)
 - [Conteneurisation (Docker)](#conteneurisation-docker)
 - [Déploiement Kubernetes](#déploiement-kubernetes)
+  - [Secrets Kubernetes](#secrets-kubernetes)
 - [Variables d'environnement](#variables-denvironnement)
 - [Axes d'amélioration sécurité](#axes-damélioration-sécurité)
 
@@ -302,7 +304,7 @@ les rapports manuellement dans Jenkins.
 │   ├── deployment.yml       # Deployment Kubernetes de l'app
 │   ├── service.yml          # Service NodePort (port 3000 → nodePort 30080)
 │   ├── configmap.yml        # Configuration non sensible (MONGO_URI)
-│   └── secret.yaml          # Identifiants MongoDB (base64, démonstration)
+│   └── secret.example.yaml  # Template du Secret mongo-secret (sans valeur réelle)
 └── README.md
 ```
 
@@ -365,9 +367,12 @@ Trivy avant push et déploiement.
 Manifestes dans `k8s/` :
 
 - `configmap.yml` : `MONGO_URI` (non sensible).
-- `secret.yaml` : `MONGO_USERNAME` / `MONGO_PASSWORD` encodés en base64
-  (⚠️ valeurs de démo — le base64 n'est **pas** un chiffrement, voir
-  [Axes d'amélioration](#axes-damélioration-sécurité)).
+- `secret.example.yaml` : **template** du `Secret` `mongo-secret` attendu par
+  `deployment.yml` (clés `MONGO_USERNAME` / `MONGO_PASSWORD`) — à titre
+  indicatif uniquement, sans valeur réelle. Le fichier `k8s/secret.yaml`
+  réel (avec les vraies valeurs) n'est **jamais versionné** (voir
+  `.gitignore`) : voir [Secrets Kubernetes](#secrets-kubernetes) ci-dessous
+  pour la façon correcte de le générer.
 - `deployment.yml` : 1 réplique du conteneur `frontend`, variables injectées
   depuis le ConfigMap et le Secret.
 - `service.yml` : `Service` de type `NodePort`, port `3000` → `nodePort
@@ -375,10 +380,49 @@ Manifestes dans `k8s/` :
 
 ```bash
 kubectl apply -f k8s/configmap.yml
-kubectl apply -f k8s/secret.yaml
+kubectl apply -f k8s/secret.yaml   # généré localement, voir section suivante — jamais committé
 kubectl apply -f k8s/deployment.yml
 kubectl apply -f k8s/service.yml
 ```
+
+### Secrets Kubernetes
+
+Le base64 utilisé par un `Secret` Kubernetes est un **encodage, pas un
+chiffrement** : toute personne ayant accès au fichier (ou à l'historique
+Git s'il y était committé) peut retrouver les identifiants en clair en une
+commande (`base64 -d`). Ce dépôt ne versionne donc **aucun secret réel** —
+`k8s/secret.yaml` est ignoré par Git et seul un template
+(`k8s/secret.example.yaml`, sans valeur) est committé.
+
+Pour générer le vrai `Secret` sans jamais l'écrire en clair dans un fichier
+versionné, deux approches :
+
+1. **Création impérative (minimum recommandé)**, à partir de variables
+   d'environnement ou des *credentials* déjà stockés côté Jenkins (ce dépôt
+   définit déjà `mongo-db-username` / `mongo-db-password` comme
+   *credentials* Jenkins pour le déploiement Docker — le même mécanisme
+   peut alimenter le `Secret` Kubernetes) :
+
+   ```bash
+   kubectl create secret generic mongo-secret \
+     --from-literal=MONGO_USERNAME="$MONGO_USERNAME" \
+     --from-literal=MONGO_PASSWORD="$MONGO_PASSWORD" \
+     --dry-run=client -o yaml | kubectl apply -f -
+   ```
+
+   Le secret n'existe alors que dans le cluster (et dans le store de
+   *credentials* Jenkins, déjà chiffré), jamais dans un fichier Git.
+
+2. **Gestionnaire de secrets dédié**, pour un usage GitOps où l'on veut
+   pouvoir committer une référence versionnée sans exposer la valeur :
+   - [Sealed Secrets](https://github.com/bitnami-labs/sealed-secrets) :
+     chiffre le `Secret` avec la clé publique du contrôleur du cluster ;
+     seul ce contrôleur peut le déchiffrer, le `SealedSecret` chiffré peut
+     alors être committé sans risque.
+   - [External Secrets Operator](https://external-secrets.io/) + HashiCorp
+     Vault / AWS Secrets Manager : le cluster va chercher le secret dans un
+     coffre externe au moment du déploiement, aucune valeur ne transite par
+     Git.
 
 ## Variables d'environnement
 
@@ -394,14 +438,22 @@ En Jenkins, ces valeurs proviennent des *credentials* `mongo-db-cred`,
 
 ## Axes d'amélioration sécurité
 
-Pistes identifiées en analysant le pipeline, volontairement laissées en
-l'état dans ce projet pédagogique mais à mentionner comme preuve de recul
-critique sur sa propre configuration :
+Pistes identifiées en analysant le pipeline. Deux ont été corrigées dans ce
+dépôt (voir ci-dessous) ; les autres sont volontairement laissées en l'état
+dans ce projet pédagogique mais à mentionner comme preuve de recul critique
+sur sa propre configuration :
 
-- **Secrets Kubernetes en clair (base64)** — `k8s/secret.yaml` est versionné
-  avec des identifiants encodés (pas chiffrés) dans Git. À remplacer par un
-  coffre de secrets externe (Vault, AWS Secrets Manager) ou un chiffrement
-  Git-friendly (Sealed Secrets, SOPS).
+- ~~Secrets Kubernetes en clair (base64)~~ — **corrigé** : `k8s/secret.yaml`
+  n'est plus versionné (ignoré par Git), seul un template sans valeur
+  (`k8s/secret.example.yaml`) est committé ; voir
+  [Secrets Kubernetes](#secrets-kubernetes) pour la génération correcte du
+  secret réel (création impérative via `kubectl create secret`, ou Sealed
+  Secrets / External Secrets Operator pour un usage GitOps).
+- ~~Tag d'image figé au déploiement~~ — **corrigé** : l'étape "Deploy to AWS"
+  redéploie désormais `espoir10/devsecops-tutore:$GIT_COMMIT`, l'image
+  précisément construite, scannée (Trivy) et poussée par ce même build —
+  plus de décalage entre l'image validée par le pipeline et celle réellement
+  déployée.
 - **Gates trop permissifs pour un usage prod** — Gitleaks et Trivy tournent
   avec `exit-code 0` (jamais bloquants) ; en prod, un secret détecté ou une
   CVE **CRITICAL** dans l'image devrait a minima faire échouer le build.
@@ -410,10 +462,6 @@ critique sur sa propre configuration :
   `X-Content-Type-Options`, anti-clickjacking, `X-Powered-By`) au lieu de les
   corriger ; un simple middleware `helmet` sur `app.js` réglerait la
   majorité de ces points.
-- **Tag d'image figé au déploiement** — l'étape "Deploy to AWS" redéploie le
-  tag `b05d8e6eacfe65efa2a89f7ee9ac1a0d6b705af8` au lieu du `$GIT_COMMIT`
-  qui vient d'être construit, poussé et scanné juste avant : à corriger pour
-  garantir que l'image déployée est bien celle validée par le pipeline.
 - **Déploiement par SSH direct avec arrêt/suppression manuelle du
   conteneur** — pas de stratégie de rollback ni de déploiement
   progressif (blue/green, rolling update) ; une migration vers l'orchestration
