@@ -4,3 +4,29 @@ solar-system.png
 .talismanrc
 coverage
 test-results.xml
+
+# Environment / secrets
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log
+npm-debug.log*
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Security scan reports produced by the Jenkins pipeline
+gitleaks-report.*
+dependency-check-report.*
+dependency-check-junit.xml
+trivy-image-*.json
+trivy-image-*.html
+trivy-image-*.xml
+zap_report.html
+zap_json_report.json
+zap_xml_report.xml
